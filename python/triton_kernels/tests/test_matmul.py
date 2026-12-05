@@ -60,6 +60,31 @@ class DType:
 @pytest.fixture
 def opt_flags_scope():
     opt_flags.reset_opt_flags_constraints()
+
+
+def test_matmul_swiglu_mxfp8_scale_store_bounds(device, opt_flags_scope):
+    # Regression test for #12365: the non-persistent kernel masked MX output
+    # scale stores by the pre-activation N instead of yN = N // 2, writing
+    # past each row's scales. N=576 -> yN=288 -> 9 scale bytes per row; with
+    # BLOCK_N=256 the last tile covers scale columns 8..11, so columns 9..11
+    # must not be stored. Spare sentinel columns catch any spill.
+    if not is_cuda() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("requires FP8 support")
+    a = torch.ones((16, 64), device=device, dtype=torch.bfloat16)
+    b = torch.ones((64, 576), device=device, dtype=torch.bfloat16)
+    scales = torch.full((16, 12), 0xA5, device=device, dtype=torch.uint8)
+    config = PrecisionConfig(out_dtype=torch.float8_e4m3fn, c_mx_scale=scales[:, :9])
+    activation = FusedActivation(FnSpecs("swiglu", swiglu_fn, ("alpha", "limit"), reduction_n=2), (1.0, 1.0))
+    epilogue = Epilogue(FnSpecs(FnName.QUANTIZE_MXFP8.name, quantize_mxfp8_fn, (), ()), (), ())
+    with opt_flags.scoped_opt_flags_constraints({"is_persistent": False, "block_n": 256, "split_k": 1}):
+        y = matmul(a, b, None, precision_config=config, fused_activation=activation, epilogue=epilogue)
+    torch.testing.assert_close(scales[:, 9:], torch.full_like(scales[:, 9:], 0xA5), rtol=0, atol=0)
+    # acc = 64 everywhere; swiglu clamps gate to limit=1 and linear to 1,
+    # so every output is 1 * sigmoid(alpha * 1) * (1 + 1) with alpha=1.
+    actual = upcast_from_mxfp(y, scales[:, :9], torch.float32, axis=-1)
+    expected = torch.full_like(actual, 2 * torch.sigmoid(torch.tensor(1.0)).item())
+    torch.testing.assert_close(actual, expected, rtol=0.04, atol=0)
+
     yield
     opt_flags.reset_opt_flags_constraints()
 
