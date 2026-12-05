@@ -60,6 +60,8 @@ class DType:
 @pytest.fixture
 def opt_flags_scope():
     opt_flags.reset_opt_flags_constraints()
+    yield
+    opt_flags.reset_opt_flags_constraints()
 
 
 def test_matmul_swiglu_mxfp8_scale_store_bounds(device, opt_flags_scope):
@@ -68,8 +70,8 @@ def test_matmul_swiglu_mxfp8_scale_store_bounds(device, opt_flags_scope):
     # past each row's scales. N=576 -> yN=288 -> 9 scale bytes per row; with
     # BLOCK_N=256 the last tile covers scale columns 8..11, so columns 9..11
     # must not be stored. Spare sentinel columns catch any spill.
-    if not is_cuda() or torch.cuda.get_device_capability() < (8, 9):
-        pytest.skip("requires FP8 support")
+    if not is_cuda() or torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("FP8 E4M3FN tests require Hopper or newer")
     a = torch.ones((16, 64), device=device, dtype=torch.bfloat16)
     b = torch.ones((64, 576), device=device, dtype=torch.bfloat16)
     scales = torch.full((16, 12), 0xA5, device=device, dtype=torch.uint8)
@@ -84,9 +86,6 @@ def test_matmul_swiglu_mxfp8_scale_store_bounds(device, opt_flags_scope):
     actual = upcast_from_mxfp(y, scales[:, :9], torch.float32, axis=-1)
     expected = torch.full_like(actual, 2 * torch.sigmoid(torch.tensor(1.0)).item())
     torch.testing.assert_close(actual, expected, rtol=0.04, atol=0)
-
-    yield
-    opt_flags.reset_opt_flags_constraints()
 
 
 def make_constraints(block_m, split_k, is_persistent, epilogue_subtile, hbm_swizzling, weight_dtype_str, num_warps):
